@@ -5,6 +5,8 @@ import android.view.MotionEvent;
 
 interface ISocketBroker {
     ParcelFileDescriptor openCompanionSocket();
+    void ensureCompanion();
+    boolean attachCompanionSocket(in ParcelFileDescriptor peer);
     String ping();
     String readProbeState();
     void setPreviewSurface(in Surface surface, IBinder owner);
@@ -17,12 +19,13 @@ interface ISocketBroker {
     String closePreviewGame();
     String gameOptions(String packageName);
     void managedActivityPulse();
+    boolean unlockDevice(String pin);
     void beginManagedScreen();
     void endManagedScreen(boolean sleep);
     void awaitGameInput(String packageName);
     String debugRuntimeState(boolean includeFocus);
     void finishManagedScreen();
+    boolean lockManagedScreen();
     void writeLocalizeConfig(String packageName, String content);
     String debugStallState();
-    boolean attachCompanionSocket(in ParcelFileDescriptor peer);
 }

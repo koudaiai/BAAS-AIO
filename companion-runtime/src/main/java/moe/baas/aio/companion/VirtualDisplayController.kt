@@ -35,10 +35,22 @@ class VirtualDisplayController {
                 manager.createVirtualDisplay("baas-aio", width, height, dpi, surface, flags)
             } catch (error: SecurityException) {
                 // Older shell builds may lack ADD_TRUSTED_DISPLAY; retain their existing path.
-                if (Build.VERSION.SDK_INT !in 30..32) throw error
+                if (Build.VERSION.SDK_INT !in 30..32) {
+                    throw IllegalStateException(
+                        "createVirtualDisplay rejected: uid=${android.os.Process.myUid()} " +
+                            "pkg=${SystemAccess.context().packageName} surface=$surface flags=$flags: ${error.message}",
+                        error)
+                }
                 Log.w("BaasRuntime", "Trusted virtual display denied; retrying without TRUSTED", error)
-                manager.createVirtualDisplay("baas-aio", width, height, dpi, surface,
-                    flags and (1 shl 10).inv())
+                try {
+                    manager.createVirtualDisplay("baas-aio", width, height, dpi, surface,
+                        flags and (1 shl 10).inv())
+                } catch (retry: SecurityException) {
+                    throw IllegalStateException(
+                        "createVirtualDisplay rejected: uid=${android.os.Process.myUid()} " +
+                            "pkg=${SystemAccess.context().packageName} surface=$surface " +
+                            "flags=${flags and (1 shl 10).inv()}: ${retry.message}", retry)
+                }
             }
         } finally {
             surface.release()

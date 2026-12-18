@@ -1079,7 +1079,13 @@ class HomeActivity : PreviewActivity() {
             onConfigure = { name -> safely {
                 startActivity(Intent(this, ScheduleActivity::class.java).putExtra("profileId", selected.id).putExtra("task", name))
             } },
-            onRunNow = { name -> safely { scheduleEdited(store.resetTaskSchedule(selected.id, name), saved = true) } },
+            onRunNow = { name -> safely {
+                // A failed batch leaves a five-minute retry gate on the profile; clearing it is what
+                // makes "run now" actually run instead of reporting due=false.
+                ManagedMode.clearRecovery(selected.id)
+                scheduleEdited(store.resetTaskSchedule(selected.id, name), saved = true)
+                if (ManagedMode.enabled) ManagedMode.scheduleChanged(this)
+            } },
             onToggle = { name, enabled -> safely { scheduleEdited(store.setEnabled(selected.id, name, enabled)) } },
             onReorder = { names ->
                 try { scheduleEdited(store.reorder(selected.id, names), saved = true); true }

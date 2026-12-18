@@ -24,6 +24,11 @@ class CompanionSocketServer(private val service: CompanionUserService) : AutoClo
     private val clients = ConcurrentHashMap.newKeySet<ParcelFileDescriptor>()
     private val slots = Semaphore(4)
     @Volatile private var closed = false
+    /** The app may connect directly, so its traffic never needs a descriptor handed over by Binder. */
+    private val appUid by lazy {
+        runCatching { SystemAccess.context().packageManager.getApplicationInfo("moe.baas.aio", 0).uid }
+            .getOrDefault(-1)
+    }
 
     init { thread(name = "baas-socket-accept", isDaemon = true) { acceptLoop() } }
 
@@ -33,8 +38,8 @@ class CompanionSocketServer(private val service: CompanionUserService) : AutoClo
                 val socket = listener.accept()
                 val uid = socket.peerCredentials.uid
                 socket.use {
-                    // The public listener remains restricted to ADB/root.
-                    if (uid != 0 && uid != 2000) {
+                    // The app itself, ADB and root may reach privileged operations.
+                    if (uid != 0 && uid != 2000 && uid != appUid) {
                         Log.d("BaasSocket", "Rejected client uid=$uid")
                     } else attach(ParcelFileDescriptor.dup(socket.fileDescriptor))
                 }
@@ -44,7 +49,11 @@ class CompanionSocketServer(private val service: CompanionUserService) : AutoClo
         }
     }
 
-    /** Takes ownership on both acceptance and rejection; shares the listener's connection limit. */
+    /**
+     * Takes ownership on both acceptance and rejection; shares the listener's connection limit.
+     * Channel ends created by the app (a socketpair handed through Binder, or a direct abstract
+     * socket connect) keep the app's SELinux label, so no policy change is needed.
+     */
     @Synchronized fun attach(descriptor: ParcelFileDescriptor): Boolean {
         if (closed || !slots.tryAcquire(500, TimeUnit.MILLISECONDS)) {
             descriptor.close()
@@ -121,6 +130,6 @@ class CompanionSocketServer(private val service: CompanionUserService) : AutoClo
     @Synchronized override fun close() {
         closed = true
         try { listener.close() } catch (_: IOException) { }
-        for (client in clients) try { client.close() } catch (_: IOException) { }
+        for (client in clients) runCatching { client.close() }
     }
 }

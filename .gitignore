@@ -13,3 +13,11 @@ artifacts/
 *.p12
 *.pfx
 signing.env
+
+# core 打包私钥与产物，绝不提交
+core-signing.pem
+*.pem
+out/
+
+# 本地工作区数据（记忆、抓取到的设备日志）
+.workbuddy/

@@ -19,15 +19,18 @@ import java.io.File
 /** AIO owns its Companion runtime inside this Shizuku root/ADB process. */
 class SocketBroker : ISocketBroker.Stub() {
     companion object {
-        const val SERVICE_VERSION = 65
+        const val SERVICE_VERSION = 66
         fun serviceArgs(context: android.content.Context) =
             rikka.shizuku.Shizuku.UserServiceArgs(android.content.ComponentName(context, SocketBroker::class.java))
                 .daemon(false).processNameSuffix("aio-broker").debuggable(BuildConfig.DEBUG)
                 .version(SERVICE_VERSION).tag("baas-aio-broker")
-        private const val SOCKET_NAME = "baas-aio-companion-v1"
+        /** Companion channel name; [CompanionBridge] connects to it directly. */
+        const val COMPANION_SOCKET = "baas-aio-companion-v1"
     }
     private var service: CompanionUserService? = null
+    @Volatile private var alignedLevel: String? = null
     @Volatile private var managedScreenHidden = false
+    @Volatile private var managedBatchWokeDevice = false
     @Volatile private var screenKeepAlive = false
     private val screenHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val screenPulse = object : Runnable {
@@ -44,6 +47,50 @@ class SocketBroker : ISocketBroker.Stub() {
     }
     private var clientOwner: android.os.IBinder? = null
     private var clientDeath: android.os.IBinder.DeathRecipient? = null
+
+    init {
+        // Binder threads are spawned by Shizuku before this service initializes and keep the
+        // unaligned "u:r:su:s0" level, so每处碰 socket 的线程都要自己对齐（见 alignCurrentThread）。
+        // Do not pre-create the companion here: doing so resolves SystemAccess.context() before the
+        // process is fully attached, which breaks DisplayManager calls that validate the package name.
+        android.util.Log.i("BaasRuntime", "Broker init MLS level=" + alignCurrentThread())
+    }
+
+    /**
+     * SELinux 的 mlsconstrain 要求 unix socket 双方 MLS level 相等。
+     *
+     * app 进程是 u:r:untrusted_app:s0:cXXX,...（带 category），而 broker 由 Shizuku
+     * 以 root 拉起，context 是 u:r:su:s0（无 category）。这里把 broker 的 MLS level
+     * 对齐到 app 的 category，domain 仍是 su —— root 能力全部保留，只是 level 与 app 一致。
+     *
+     * 关键点：MLS level 是**按线程**生效的（/proc/self/attr/current 只改当前线程）。
+     * binder 线程在 Shizuku 启动服务时就已创建，永远是未对齐的 u:r:su:s0，所以只在 init
+     * 里对齐一次不够：那样的线程建出来的 socket 标签没有 category，SELinux 开启时 app
+     * 一读写就被拒（表现为 broker 被 DeadObjectException 干掉）。因此每个要碰 socket 的
+     * 线程都必须自己先对齐一次。
+     */
+    private fun appMlsLevel(): String? {
+        alignedLevel?.let { return it }
+        return runCatching {
+            val appPid = ProcessBuilder("pidof", "moe.baas.aio")
+                .redirectErrorStream(true).start()
+                .inputStream.bufferedReader().use { it.readText() }
+                .trim().split(" ").firstOrNull() ?: return@runCatching null
+            val categories = File("/proc/$appPid/attr/current").readText().trim().substringAfter("s0:", "")
+            if (categories.isBlank()) null else ("u:r:su:s0:" + categories).also { alignedLevel = it }
+        }.getOrNull()
+    }
+
+    /** Aligns the calling thread and returns the level in effect, or null when it cannot be read. */
+    private fun alignCurrentThread(): String? {
+        val level = appMlsLevel() ?: return null
+        return runCatching {
+            File("/proc/self/attr/current").writeText(level)
+            level
+        }.onFailure {
+            android.util.Log.e("BaasRuntime", "Align MLS level failed: $level", it)
+        }.getOrNull()
+    }
 
     @Synchronized override fun attachClient(owner: android.os.IBinder) {
         if (clientOwner == owner) return
@@ -62,7 +109,7 @@ class SocketBroker : ISocketBroker.Stub() {
         service ?: CompanionUserService().also { service = it }
 
     @Synchronized private fun shutdown(): Nothing {
-        if (BuildConfig.DEBUG) android.util.Log.d("BaasRuntime", "Runtime shutdown: client owner died or destroy requested; display=${service?.displayId}")
+        android.util.Log.e("BaasRuntime", "Runtime shutdown: client owner died or destroy requested; display=${service?.displayId}")
         val runtime = service
         try {
             runtime?.launchedGamePackages()?.forEach { name ->
@@ -180,12 +227,13 @@ class SocketBroker : ISocketBroker.Stub() {
     }
 
     @Synchronized override fun beginManagedScreen() {
-        // The power key can restore the panel without updating our session state.
-        check(companion().setPhysicalScreenOff(true)) { "Cannot turn off the physical panel" }
-        managedScreenHidden = true
-        screenKeepAlive = true
+        // Keep the panel on for the whole batch. Blanking it fought PowerManager (the display slept
+        // mid-run and injected input was rejected), and it surprised the user if they picked the
+        // phone up. The display is only turned off again by lockManagedScreen() at the end.
+        managedScreenHidden = false
+        managedBatchWokeDevice = true
+        screenKeepAlive = false
         screenHandler.removeCallbacks(screenPulse)
-        screenHandler.post(screenPulse)
     }
 
     @Synchronized override fun endManagedScreen(sleep: Boolean) {
@@ -196,10 +244,15 @@ class SocketBroker : ISocketBroker.Stub() {
             val power = moe.baas.aio.companion.SystemAccess.context()
                 .getSystemService(android.os.PowerManager::class.java)
             if (power.isInteractive) {
-                check(moe.baas.aio.companion.SystemAccess.keyEvent(0, android.view.KeyEvent.KEYCODE_SLEEP)) {
-                    "Cannot put the device to sleep"
+                val injected = moe.baas.aio.companion.SystemAccess.keyEvent(0, android.view.KeyEvent.KEYCODE_SLEEP)
+                if (!injected) {
+                    // Injection can be dropped while the display powers down; shell fallback is equivalent.
+                    runCatching {
+                        ProcessBuilder("input", "keyevent", "223").redirectErrorStream(true).start()
+                            .waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
                 }
-                val deadline = android.os.SystemClock.elapsedRealtime() + 2000
+                val deadline = android.os.SystemClock.elapsedRealtime() + 3000
                 while (power.isInteractive && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
                 check(!power.isInteractive) { "Device did not enter sleep" }
             }
@@ -217,8 +270,44 @@ class SocketBroker : ISocketBroker.Stub() {
         screenHandler.removeCallbacks(screenPulse)
     }
 
+    /**
+     * End of a managed batch: hand the device back locked.
+     *
+     * While the batch ran, the physical panel was blanked through SurfaceControl so the virtual
+     * display kept composing; that leaves the system interactive with a dark screen. A real sleep
+     * returns the keyguard instead of that half-awake state, so the next batch wakes and unlocks
+     * like any other cold start.
+     */
+    @Synchronized override fun lockManagedScreen(): Boolean {
+        screenKeepAlive = false
+        screenHandler.removeCallbacks(screenPulse)
+        // Only lock when this batch is the one that woke the device; a batch that ran while the user
+        // was already holding the phone must not snatch it away.
+        if (!managedBatchWokeDevice) return true
+        managedBatchWokeDevice = false
+        return try {
+            endManagedScreen(true)
+            DebugTrace.log("Managed batch end: device locked")
+            true
+        } catch (error: Exception) {
+            android.util.Log.e("BaasRuntime", "Cannot lock after the managed batch; restoring the panel", error)
+            DebugTrace.log("Managed batch end: lock failed (${error.message}); restoring the panel", 2)
+            // Never leave the user with a dark screen that no longer reacts to the task.
+            runCatching { endManagedScreen(false) }
+            false
+        }
+    }
+
     override fun managedActivityPulse() {
         moe.baas.aio.companion.SystemAccess.userActivity(0)
+    }
+
+    /** Types the PIN into the keyguard bouncer. The PIN itself is never logged or echoed. */
+    override fun unlockDevice(pin: String): Boolean {
+        val started = android.os.SystemClock.elapsedRealtime()
+        val ok = companion().unlock(pin)
+        DebugTrace.log("Unlock attempt digits=${pin.length} ok=$ok elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms")
+        return ok
     }
 
     override fun gameOptions(packageName: String): String {
@@ -299,7 +388,7 @@ class SocketBroker : ISocketBroker.Stub() {
 
     private fun connectSocket(): ParcelFileDescriptor =
         LocalSocket().use { socket ->
-            socket.connect(LocalSocketAddress(SOCKET_NAME, LocalSocketAddress.Namespace.ABSTRACT))
+            socket.connect(LocalSocketAddress(COMPANION_SOCKET, LocalSocketAddress.Namespace.ABSTRACT))
             socket.soTimeout = 20000
             Os.setsockoptTimeval(socket.fileDescriptor, OsConstants.SOL_SOCKET,
                 OsConstants.SO_SNDTIMEO, StructTimeval.fromMillis(20000))
@@ -307,17 +396,32 @@ class SocketBroker : ISocketBroker.Stub() {
         }
 
     override fun openCompanionSocket(): ParcelFileDescriptor = try {
+        // Binder threads keep the unaligned level, and the client socket inherits the label of the
+        // thread that creates it; align here so the handed-over fd carries the app's categories.
+        alignCurrentThread()
         companion()
         connectSocket()
     } catch (error: Exception) {
         val cause = (error as? java.lang.reflect.InvocationTargetException)?.targetException ?: error
+        // binder 会杀掉抛出 RuntimeException 的服务端，客户端只看到 DeadObjectException。
+        // 这里必须先把真实原因写进 logcat，否则故障信息会彻底丢失。
+        android.util.Log.e("BaasRuntime", "openCompanionSocket failed: " + cause.javaClass.name + ": " + cause.message, cause)
+        cause.printStackTrace()
         throw IllegalStateException("AIO device runtime failed: ${cause.message ?: cause.javaClass.simpleName}; check Shizuku permission", cause)
     }
 
+    /** Brings the companion (and its listener socket) up on an aligned thread before a direct connect. */
+    override fun ensureCompanion() {
+        alignCurrentThread()
+        companion()
+    }
+
+    /** Hands the app-created channel end to the companion; the socket keeps the app's label. */
     override fun attachCompanionSocket(peer: ParcelFileDescriptor): Boolean = try {
-        companion().attachSocket(peer)
+        alignCurrentThread()
+        companion().attachCompanionSocket(peer)
     } catch (error: Exception) {
-        peer.close()
+        runCatching { peer.close() }
         throw error
     }
 

@@ -1,7 +1,8 @@
 package moe.baas.aio
 
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import moe.baas.aio.companion.GamePackages
-
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
@@ -33,6 +34,7 @@ class CompanionBridge(private val broker: ISocketBroker) : AutoCloseable {
         catch (error: Exception) {
             DebugTrace.log("App socketpair unavailable; using broker socket: $error", 2)
         }
+        directChannel()?.let { return it }
         var last: Throwable? = null
         repeat(3) {
             val channel = Channel(broker.openCompanionSocket())
@@ -59,10 +61,40 @@ class CompanionBridge(private val broker: ISocketBroker) : AutoCloseable {
                 }
                 check(broker.attachCompanionSocket(it)) { "Companion channel limit reached" }
             }
-            return Channel(local).also { it.request(JSONObject().put("cmd", "ping")) }
+            val channel = Channel(local)
+            return try {
+                channel.request(JSONObject().put("cmd", "ping"))
+                channel
+            } catch (error: Throwable) {
+                channel.close(); throw error
+            }
         } catch (error: Throwable) {
             local.close()
             throw error
+        }
+    }
+
+    /** Connects to the broker's companion socket as this app; the broker whitelists this uid. */
+    private fun directChannel(): Channel? {
+        val socket = LocalSocket()
+        return try {
+            broker.ensureCompanion()
+            socket.connect(LocalSocketAddress(SocketBroker.COMPANION_SOCKET, LocalSocketAddress.Namespace.ABSTRACT))
+            val descriptor = ParcelFileDescriptor.dup(socket.fileDescriptor)
+            try {
+                for (option in intArrayOf(OsConstants.SO_SNDTIMEO, OsConstants.SO_RCVTIMEO)) {
+                    Os.setsockoptTimeval(descriptor.fileDescriptor, OsConstants.SOL_SOCKET, option,
+                        StructTimeval.fromMillis(20_000))
+                }
+                Channel(descriptor).also { it.request(JSONObject().put("cmd", "ping")) }
+            } catch (error: Throwable) {
+                descriptor.close(); throw error
+            }
+        } catch (error: Throwable) {
+            DebugTrace.log("Direct companion connect failed; falling back to the broker channel: ${error.message}", 2)
+            null
+        } finally {
+            runCatching { socket.close() }
         }
     }
 
@@ -89,9 +121,21 @@ class CompanionBridge(private val broker: ISocketBroker) : AutoCloseable {
     fun debugState(includeFocus: Boolean = false): String =
         if (!BuildConfig.DEBUG) "{}" else try { broker.debugRuntimeState(includeFocus) } catch (error: Exception) { "Diagnostic unavailable: $error" }
     fun beginManagedScreen() {
-        DebugTrace.log("Panel off requested; before=" + debugState())
+        DebugTrace.log("Managed screen started; before=" + debugState())
         broker.beginManagedScreen()
-        DebugTrace.log("Panel off completed; after=" + debugState())
+        DebugTrace.log("Managed screen ready; after=" + debugState())
+    }
+    /** Unlock the keyguard with the user's PIN. The PIN is passed through without any echo. */
+    fun unlockDevice(pin: String): Boolean {
+        require(pin.isNotEmpty()) { "No unlock PIN configured" }
+        DebugTrace.log("Keyguard unlock requested digits=${pin.length}")
+        return broker.unlockDevice(pin)
+    }
+    /** End of a managed batch: lock the device instead of leaving a dark but interactive screen. */
+    fun lockManagedScreen(): Boolean {
+        val locked = broker.lockManagedScreen()
+        DebugTrace.log("Managed end-of-batch lock requested; locked=$locked")
+        return locked
     }
     fun brokerInfo(): String = broker.ping()
     fun probeState(): String = broker.readProbeState()
